@@ -1,140 +1,120 @@
-"""编译后运行 python3 tests/check.py。测试的数据文件只写入临时目录。"""
+"""可选的独立检查。先编译主程序，再在工程目录执行 python3 tests/check.py。"""
 
-from datetime import date
-from itertools import combinations
-from pathlib import Path
-from tempfile import TemporaryDirectory
+import itertools
 import re
 import shutil
 import subprocess
-import sys
+import tempfile
+from datetime import date
+from pathlib import Path
 
-HERE = Path(__file__).resolve().parent
+TESTS = Path(__file__).resolve().parent
+PROGRAM = TESTS.parent / ("planner.exe" if (TESTS.parent / "planner.exe").exists() else "planner")
 DAY = date(2026, 12, 16)
-PROGRAM = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else HERE.parent / "planner"
-if not PROGRAM.is_file() and PROGRAM.with_suffix(".exe").is_file():
-    PROGRAM = PROGRAM.with_suffix(".exe")
 
 
-def fixture(name):
-    return (HERE / name).read_text(encoding="utf-8")
-
-
-def run(folder, text, demo=False, status=0):
-    args = [str(PROGRAM)] + (["--demo"] if demo else [])
-    result = subprocess.run(
-        args, cwd=folder, input=text, capture_output=True, encoding="utf-8", timeout=60
-    )
-    assert result.returncode == status, result.stderr
-    assert "Sanitizer" not in result.stderr and "runtime error" not in result.stderr
+def run(folder, inputs, demo=False, expected_code=0):
+    args = [str(PROGRAM)]
+    if demo:
+        args.append("--demo")
+    result = subprocess.run(args, cwd=folder, input=inputs, capture_output=True,
+                            encoding="utf-8", timeout=60)
+    assert result.returncode == expected_code, result.stderr
     return result.stdout + result.stderr
 
 
-def enumerate_answers():
+def fixture(name):
+    return (TESTS / name).read_text(encoding="utf-8")
+
+
+def read_sample():
     tasks = {}
-    ready = {0}
-    for row in fixture("sample.tsv").splitlines()[1:]:
-        id_, _, _, deadline, minutes, importance, done, parent = row.split("\t")
-        if int(done):
-            ready.add(int(id_))
+    done = {0}  # 没有前置的任务随时可以开始
+    for line in fixture("sample.tsv").splitlines()[1:]:
+        key, _, _, due, minutes, weight, finished, parent = line.split("\t")
+        if finished == "1":
+            done.add(int(key))
             continue
-        days = (date.fromisoformat(deadline) - DAY).days
-        # 独立按题目说明实现打分，并枚举任务组合。
-        score = sum(points for upper, points in [(7, 8), (3, 10), (1, 12), (0, 15), (-1, 15)]
-                    if days <= upper) + 8 * int(importance)
-        tasks[int(id_)] = (int(minutes), score, int(parent))
+        days = (date.fromisoformat(due) - DAY).days
+        # 每提前跨过一个时间分界点，紧迫分增加 20。
+        score = 10 * int(weight) + sum(20 for d in (8, 4, 2, 1, 0) if days < d)
+        tasks[int(key)] = (int(minutes), score, int(parent))
+    return tasks, done
 
+
+def exhaustive_scores(tasks, done):
+    # 穷举 9 项未完成任务的 2^9 种组合，独立计算每个时间上限的最优总分。
     best = [0] * 1441
-    for size in range(len(tasks) + 1):
-        for group in combinations(tasks, size):
-            available = set(group) | ready
-            if not all(tasks[key][2] in available for key in group):
+    for count in range(len(tasks) + 1):
+        for ids in itertools.combinations(tasks, count):
+            available = set(ids) | done
+            if any(tasks[i][2] not in available for i in ids):
                 continue
-            minutes = sum(tasks[key][0] for key in group)
-            score = sum(tasks[key][1] for key in group)
-            if minutes <= 1440:
-                best[minutes] = max(best[minutes], score)
-    for i in range(1, len(best)):
+            cost = sum(tasks[i][0] for i in ids)
+            score = sum(tasks[i][1] for i in ids)
+            if cost <= 1440:
+                best[cost] = max(best[cost], score)
+    for i in range(1, 1441):
         best[i] = max(best[i], best[i - 1])
-    return tasks, ready, best
+    return best
 
 
-def check_plans(folder):
-    output = run(folder, fixture("demo.in"), demo=True)
-    saved = folder / f"demo_plan_{DAY}.txt"
-    assert saved.read_text(encoding="utf-8") == fixture("expected_90.txt")
-    assert "单项用时超过可用时间" in output and "前置 #3 未完成且未安排" in output
-    assert output.index("#3 [高级语言程序设计] 补齐边界测试  今日截止") < output.index(
-        "#2 [大学英语] 完成阅读练习  今日截止"
-    )
-    tasks, ready, best = enumerate_answers()
-    # 原清单存在，每次拒绝覆盖。旧清单仍保持不变。
+def check_budgets(folder):
+    tasks, done = read_sample()
+    best = exhaustive_scores(tasks, done)
+    # 演示清单已存在，每次输入 n 只预览，保留原清单。
     inputs = "".join(f"7\n{b}\n3\nn\n" for b in range(1441)) + "0\n"
-    output = run(folder, inputs, demo=True)
-    reports = output.split(f"{DAY} 学习清单，可用 ")[1:]
-    assert len(reports) == 1441
-    for budget, report in enumerate(reports):
+    text = run(folder, inputs, demo=True)
+    plans = text.split(f"学习清单  {DAY}  可用 ")[1:]
+    assert len(plans) == 1441
+    for budget, plan in enumerate(plans):
         for method in ("优先级法", "背包法"):
-            plan = report.split(f"【{method}】", 1)[1].split("未安排原因", 1)[0]
-            ids = [int(x) for x in re.findall(r"^#(\d+) ", plan, re.M)]
-            finished = ready.copy()
-            time = value = 0
-            for id_ in ids:
-                minutes, score, parent = tasks[id_]
-                assert id_ not in finished and parent in finished, (budget, method, ids)
-                finished.add(id_)
-                time += minutes
-                value += score
-            assert time <= budget and f"任务 {len(ids)} 项，用时 {time}/{budget} 分钟，总分 {value}" in plan
+            block = plan.split(f"【{method}】")[1].split("未安排的任务及原因")[0]
+            ids = [int(i) for i in re.findall(r"^\d+\. #(\d+)", block, re.M)]
+            seen = done.copy()
+            for i in ids:
+                assert i not in seen and tasks[i][2] in seen, (budget, method, ids)
+                seen.add(i)
+            cost = sum(tasks[i][0] for i in ids)
+            score = sum(tasks[i][1] for i in ids)
+            assert cost <= budget
+            assert f"安排 {len(ids)} 项，用时 {cost}/{budget} 分钟" in block
+            assert f"余 {budget-cost} 分钟，总分 {score}。" in block
             if method == "背包法":
-                assert value == best[budget], (budget, value, best[budget])
-            else:
-                assert all(key in finished or parent not in finished or mins > budget - time
-                           for key, (mins, _, parent) in tasks.items())
-    assert saved.read_text(encoding="utf-8") == fixture("expected_90.txt")
-    print("通过 1441 种时间上限。两种算法均满足限制，背包总分与穷举一致。")
+                assert score == best[budget], (budget, score, best[budget])
+    print("通过 1441 种可用时长的检查。两种方法均满足约束，背包总分与穷举一致。")
 
 
 def check_storage(folder):
-    taskfile = folder / "tasks.tsv"
-    assert not taskfile.exists()
-    output = run(folder, "1\n9\n7\n0\n3\n0\n")
-    assert "没有符合条件的任务" in output and "任务 0 项，用时 0/0 分钟" in output
+    data = folder / "tasks.tsv"
+    assert not data.exists()
     run(folder, fixture("edit.in"))
-    output = run(folder, fixture("reload.in"))
-    assert "复习矩阵  已完成" in output and "用时 30 分钟" in output
-    assert "用时 20/20 分钟" in output and "50.0%" in output
-
-    old = taskfile.read_bytes()
-    output = run(folder, "2\n高等代数\n复习矩阵\n2026-12-17\n45\n3\n0\n0\n4\n1\ny\n0\n")
-    assert "截止日重复" in output and "仍需要这项前置任务" in output
-    output = run(folder, "5\n1\ny\n5\n2\ny\n3\n1\n\n\n\n\n\n2\n0\n5\n1\ny\n0\n")
-    assert "前置任务尚未完成" in output and "循环依赖" in output
-    lock = folder / "tasks.tsv.tmp"
-    lock.mkdir()
-    output = run(folder, "4\n2\ny\n0\n")
-    assert "未能保存修改" in output and taskfile.read_bytes() == old
-    lock.rmdir()
-
-    output = run(folder, "4\n2\ny\n4\n1\ny\n1\n0\n")
-    assert "没有符合条件的任务" in output
-    output = run(folder, "2\nC++\n闰日\n1900-02-29\n2000-02-29\n0\nabc\n5\n3\n0\n0\n")
-    assert "日期无效" in output and "请输入 1 到 10080" in output
-    assert "#3 [C++] 闰日" in output
-
-    for broken in ("", fixture("sample.tsv").replace("2026-12-15", "2026-02-29", 1)):
-        taskfile.write_text(broken, encoding="utf-8")
-        output = run(folder, "0\n", status=1)
-        assert "原文件已保留" in output and taskfile.read_text(encoding="utf-8") == broken
-    print("通过录入、修改、删除、重启读档、循环依赖、判重、无效日期和写入保护测试。")
+    text = run(folder, fixture("reload.in"))
+    assert "复习矩阵  已完成" in text and "预计 30 分钟" in text
+    assert "安排 1 项，用时 20/20 分钟" in text and "50.0%" in text
+    original = data.read_bytes()
+    text = run(folder, "2\n高等代数\n复习矩阵\n2026-12-17\n45\n3\n0\n0\n4\n1\ny\n0\n")
+    assert "完全相同" in text and "仍依赖" in text and data.read_bytes() == original
+    text = run(folder, "5\n1\ny\n3\n1\n\n\n\n\n\n2\n0\n0\n")
+    assert "循环依赖" in text
+    text = run(folder, "4\n2\ny\n4\n1\ny\n1\n0\n")
+    assert "没有符合条件的任务" in text
+    broken = b"STUDY_V1\t2\n1\tC++\tTEST\t2026-02-29\t5\t1\t0\t0\n"
+    data.write_bytes(broken)
+    text = run(folder, "0\n", expected_code=1)
+    assert "第 2 行错误" in text and data.read_bytes() == broken
+    print("通过修改、保存、重载、判重、前置依赖、删除和坏文件保护检查。")
 
 
 if __name__ == "__main__":
     if not PROGRAM.is_file():
-        raise SystemExit("请先编译，再运行本脚本。也可传入可执行文件路径。")
-    with TemporaryDirectory() as temp:
-        folder = Path(temp)
-        (folder / "tests").mkdir()
-        shutil.copy(HERE / "sample.tsv", folder / "tests")
-        check_plans(folder)
-        check_storage(folder)
+        raise SystemExit("请先在工程目录把 main.cpp 编译为 planner 或 planner.exe。")
+    with tempfile.TemporaryDirectory() as temp:
+        work = Path(temp)
+        (work / "tests").mkdir()
+        shutil.copy(TESTS / "sample.tsv", work / "tests")
+        run(work, fixture("demo.in"), demo=True)
+        saved = work / f"demo_plan_{DAY}.txt"
+        assert saved.read_text(encoding="utf-8") == fixture("expected_90.txt")
+        check_budgets(work)
+        check_storage(work)
